@@ -6,6 +6,10 @@ on:
         description: "Leave empty to build. For a signed package check, enter its SHA-256."
         type: string
         required: false
+      sample:
+        description: "Optional Base64 PNG of the synthetic test table. Never use private data."
+        type: string
+        required: false
       release:
         description: "Release tag for a signed package check"
         type: string
@@ -83,6 +87,8 @@ jobs:
           if ($LASTEXITCODE -or (Get-FileHash signed.sqocr).Hash -ne $env:SHA256) { throw "Unexpected package" }
           python -m zipfile -e signed.sqocr stage
       - name: Check isolated launch, relocation, Unicode paths and CPU inference
+        env:
+          SAMPLE: ${{ inputs.sample }}
         run: |
           @'
           import os, json, subprocess, tempfile
@@ -116,6 +122,13 @@ jobs:
           words = json.loads(run("worker.py", data=img))["words"]
           print(words)
           assert any(w[4] == "K123456" and w[5] >= .90 for w in words)
+          if os.environ.get("SAMPLE"):
+              import base64, hashlib
+              sample = base64.b64decode(os.environ["SAMPLE"], validate=True)
+              assert hashlib.sha256(sample).hexdigest() == "eadf44370602b8975f5266546e3efb1b394a3fcdb6a6c75a93a3d45da34593c2"
+              out = json.loads(run("worker.py", data=sample))
+              assert len(out["words"]) >= 15
+              print("SYNTHETIC", json.dumps(out, ensure_ascii=True))
           root.rename(Path("stage"))
           '@ | python -
       - name: Archive runtime only
