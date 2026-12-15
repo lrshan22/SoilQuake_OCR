@@ -42,6 +42,9 @@ jobs:
               for name in z.namelist():
                   if name == "worker.py" or name.startswith("models/"):
                       z.extract(name, "stage")
+              # Keep model paths relative to the worker cwd on Windows.
+              worker = Path("stage/worker.py")
+              worker.write_bytes(worker.read_bytes().replace(b'Path(__file__).resolve().parent / "models"', b'Path("models")'))
               manifest = json.loads(z.read("manifest.json"))
               manifest["platform"] = "windows-x64"
               Path("stage/manifest.json").write_text(json.dumps(manifest), encoding="utf8")
@@ -82,7 +85,7 @@ jobs:
       - name: Check isolated launch, relocation, Unicode paths and CPU inference
         run: |
           @'
-          import os, json, struct, subprocess, tempfile
+          import os, json, subprocess, tempfile
           from pathlib import Path
           parent = Path(os.environ["RUNNER_TEMP"]) / "模拟用户 文件" / "SoilQuake/extensions/paddleocr"
           parent.mkdir(parents=True)
