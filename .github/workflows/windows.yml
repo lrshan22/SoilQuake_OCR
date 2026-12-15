@@ -1,0 +1,130 @@
+name: Windows x64 OCR
+on:
+  workflow_dispatch:
+    inputs:
+      sha256:
+        description: "Leave empty to build. For a signed package check, enter its SHA-256."
+        type: string
+        required: false
+      release:
+        description: "Release tag for a signed package check"
+        type: string
+        default: ocr-v1
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - name: Verify platform
+        run: |
+          if ($env:PROCESSOR_ARCHITECTURE -ne "AMD64") { throw "Expected AMD64" }
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9
+        if: inputs.sha256 == ''
+        with:
+          version: "0.12.3"
+          enable-cache: false
+      - name: Build portable CPU runtime with the published models and worker
+        if: inputs.sha256 == ''
+        run: |
+          $ErrorActionPreference = "Stop"
+          curl.exe --fail --location --retry 3 --silent --show-error -o base.sqocr "https://github.com/lrshan22/SoilQuake_OCR/releases/download/ocr-v1/SoilQuake-PaddleOCR-macos-arm64.sqocr"
+          if ((Get-FileHash base.sqocr).Hash -ne "d77926a325dc467bf50a735001bb2d78d44c8f9130679b7f77ff3a98ed4ac14f") { throw "Unexpected base package" }
+          @'
+          import json, re, zipfile
+          from pathlib import Path
+          with zipfile.ZipFile("base.sqocr") as z:
+              for name in z.namelist():
+                  if name == "worker.py" or name.startswith("models/"):
+                      z.extract(name, "stage")
+              manifest = json.loads(z.read("manifest.json"))
+              manifest["platform"] = "windows-x64"
+              Path("stage/manifest.json").write_text(json.dumps(manifest), encoding="utf8")
+              versions = re.findall(r"^- \[([\w.-]+) (\S+)\]", z.read("THIRD_PARTY_NOTICES.md").decode(), re.M)
+              assert len(versions) >= 70
+              Path("packages.txt").write_text("colorama==0.4.6\n" + "".join(
+                  f"{n}=={v}\n" for n, v in versions if n != "pip"))
+          '@ | python -
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          uv python install 3.12.13 --install-dir .\cpython --no-bin --no-registry
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $src = (Get-ChildItem .\cpython -Directory -Filter "cpython-3.12.13-windows-x86_64*").FullName
+          if (Test-Path "$src\install\python.exe") { $src = "$src\install" }
+          Move-Item $src stage\runtime
+          uv pip install --python stage\runtime\python.exe --target stage\runtime\Lib\site-packages --only-binary :all: --link-mode copy -r packages.txt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          @'
+          import shutil
+          from pathlib import Path
+          root = Path("stage/runtime")
+          for path in sorted(root.rglob("*"), reverse=True):
+              if path.is_file() and path.suffix == ".pyc":
+                  path.unlink()
+              elif path.is_dir() and (path.name in {"test","tests","SelfTest","__pycache__","Scripts"} or path.as_posix() == "stage/runtime/Lib/site-packages/bin"):
+                  shutil.rmtree(path)
+          '@ | python -
+      - name: Download signed candidate
+        if: inputs.sha256 != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE: ${{ inputs.release }}
+          SHA256: ${{ inputs.sha256 }}
+        run: |
+          if ($env:SHA256 -notmatch '^[0-9a-f]{64}$' -or $env:RELEASE -notmatch '^ocr-[a-z0-9.-]+$') { throw "Invalid release or hash" }
+          gh release download $env:RELEASE -R $env:GITHUB_REPOSITORY -p SoilQuake-PaddleOCR-windows-x64.sqocr -O signed.sqocr
+          if ($LASTEXITCODE -or (Get-FileHash signed.sqocr).Hash -ne $env:SHA256) { throw "Unexpected package" }
+          python -m zipfile -e signed.sqocr stage
+      - name: Check isolated launch, relocation, Unicode paths and CPU inference
+        run: |
+          @'
+          import os, json, struct, subprocess, tempfile
+          from pathlib import Path
+          parent = Path(os.environ["RUNNER_TEMP"]) / "模拟用户 文件" / "SoilQuake/extensions/paddleocr"
+          parent.mkdir(parents=True)
+          work = parent / "tmp12345678"
+          work.mkdir()
+          root = Path("stage").rename(work / "new")
+          env = {k: v for k,v in os.environ.items() if k.upper() in
+              "HOME USER USERPROFILE USERNAME TMP TEMP TMPDIR LANG LC_ALL LOCALAPPDATA APPDATA PROGRAMDATA SYSTEMROOT WINDIR COMSPEC NUMBER_OF_PROCESSORS PROCESSOR_ARCHITECTURE PATH".split()}
+          def run(*args, data=b""):
+              with tempfile.TemporaryDirectory() as cache, tempfile.TemporaryFile() as src, tempfile.TemporaryFile() as out:
+                  env["PADDLE_PDX_CACHE_HOME"] = cache
+                  src.write(data)
+                  src.seek(0)
+                  subprocess.run([root / "runtime/python.exe", "-I", "-B", *args], cwd=root,
+                      stdin=src, stdout=out, env=env, check=True, timeout=120, creationflags=subprocess.CREATE_NO_WINDOW)
+                  out.seek(0)
+                  return out.read()
+          assert run("-c", "import sys,struct; print(sys.version.split()[0], struct.calcsize('P'))").strip() == b"3.12.13 8"
+          manifest = json.loads((root / "manifest.json").read_bytes())
+          assert manifest["platform"] == "windows-x64" and manifest["protocol"] == 2
+          assert json.loads(run("worker.py","--check")) == {key:manifest[key] for key in ("protocol","engine")}
+          root = root.rename(parent / "current")
+          img = run("-c", """from PIL import Image, ImageDraw, ImageFont
+          import sys
+          im = Image.new("RGB",(450,130),"white")
+          ImageDraw.Draw(im).text((32,20),"K123456",font=ImageFont.truetype("arial.ttf",64),fill="black")
+          im.save(sys.stdout.buffer,format="PNG")""")
+          words = json.loads(run("worker.py", data=img))["words"]
+          print(words)
+          assert any(w[4] == "K123456" and w[5] >= .90 for w in words)
+          root.rename(Path("stage"))
+          '@ | python -
+      - name: Archive runtime only
+        if: inputs.sha256 == ''
+        run: |
+          python -c "import shutil;shutil.make_archive('runtime','zip','stage','runtime')"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          (Get-FileHash runtime.zip).Hash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.sha256 == ''
+        with:
+          name: windows-x64-runtime
+          path: runtime.zip
+          retention-days: 1
+          compression-level: 0
