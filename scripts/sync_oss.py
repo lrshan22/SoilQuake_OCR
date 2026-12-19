@@ -13,7 +13,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 KEY = Ed25519PublicKey.from_public_bytes(
     bytes.fromhex("d66d175e0a2bcbea1eaa1f6eab2e8c11ebc7ca4d456734fa11661fee4ca0cfc1")
 )
-PREFIX = "ocr-v1/"
+PREFIX = "ocr/"
 
 
 def index(root, tag):

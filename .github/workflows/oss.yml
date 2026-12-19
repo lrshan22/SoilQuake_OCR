@@ -34,6 +34,13 @@ jobs:
           gh release download "$tag" -D artifacts -p 'SoilQuake-PaddleOCR-*.sqocr' -p 'SoilQuake-PaddleOCR-*.sqocr.sha256'
           python3 -m venv .venv
           .venv/bin/pip install -q 'oss2==2.19.1' 'cryptography>=44,<50'
+      - name: Verify GitHub OIDC subject
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd
+        with:
+          script: |
+            const token = await core.getIDToken('sts.aliyuncs.com')
+            const claims = JSON.parse(Buffer.from(token.split('.')[1], 'base64url'))
+            core.info('OIDC subject: ' + claims.sub)
       - uses: aliyun/configure-aliyun-credentials-action@1e5248c8d5d93a8781ac344a68e19a43341e79e6
         id: sts
         with:
