@@ -5,6 +5,7 @@ import json
 import os
 import re
 import sys
+import time
 import zipfile
 from pathlib import Path
 
@@ -54,22 +55,44 @@ def publish(root, release, bucket):
     except oss2.exceptions.NoSuchKey:
         previous = None
 
+    def matches(dest, md5):
+        try:
+            return bucket.head_object(dest).etag.lower() == md5.hex()
+        except oss2.exceptions.ServerError as exc:
+            if exc.status == 404:
+                return False
+            raise
+
     def put(path):
+        dest = PREFIX + path.name
         with path.open("rb") as f:
             md5 = hashlib.file_digest(f, "md5").digest()
-            f.seek(0)
-            bucket.put_object(
-                PREFIX + path.name,
-                f,
-                headers={
-                    "Content-MD5": oss2.utils.b64encode_as_string(md5),
-                    "Cache-Control": "no-cache",
-                    "x-oss-storage-class": "Standard",
-                },
-            )
-        if bucket.head_object(PREFIX + path.name).etag.lower() != md5.hex():
-            raise ValueError(f"Remote mismatch: {path.name}")
-        print("Verified", path.name, flush=True)
+            headers = {
+                "Content-MD5": oss2.utils.b64encode_as_string(md5),
+                "Cache-Control": "no-cache",
+                "x-oss-storage-class": "Standard",
+            }
+            for attempt in range(3):
+                try:
+                    # Resume a partial release, including a lost PUT response.
+                    if matches(dest, md5):
+                        print("Unchanged", path.name, flush=True)
+                        return
+                    f.seek(0)
+                    bucket.put_object(dest, f, headers=headers)
+                    if not matches(dest, md5):
+                        raise ValueError(f"Remote mismatch: {path.name}")
+                    print("Verified", path.name, flush=True)
+                    return
+                except (
+                    oss2.exceptions.RequestError,
+                    oss2.exceptions.ServerError,
+                ) as exc:
+                    if attempt == 2 or (
+                        0 < exc.status < 500 and exc.status not in (408, 429)
+                    ):
+                        raise
+                    time.sleep(5 * (attempt + 1))
 
     for target, item in release["packages"].items():
         if previous:
